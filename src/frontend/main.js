@@ -20,6 +20,7 @@ Alpine.data('companion', () => ({
   toasts: [],
   fw: null, // firmware popover: { path, size, uploaded }
   fwOpen: false,
+  mode: 'normal', // 'normal' | 'bootloader' (MCUboot recovery: no library commands)
   basename,
 
   async init() {
@@ -27,7 +28,7 @@ Alpine.data('companion', () => ({
       const frac = total ? done / total : 1;
       this.progress = Math.floor(((index + frac) / count) * 100);
     });
-    tiny.win.onDrop((paths) => (this.fwOpen ? this.setFirmware(paths) : this.stage(paths)));
+    tiny.win.onDrop((paths) => (this.mode === 'bootloader' ? this.setFirmware(paths) : this.stage(paths)));
 
     await this.refreshPorts();
     if (this.port) await this.connect();
@@ -68,7 +69,7 @@ Alpine.data('companion', () => ({
     this.connecting = true;
     this.connectError = '';
     try {
-      await this.fetchLibrary();
+      await this.detect();
       this.connected = true;
     } catch (e) {
       this.connectError = String(e.message ?? e);
@@ -79,6 +80,7 @@ Alpine.data('companion', () => ({
 
   disconnect() {
     this.connected = false;
+    this.mode = 'normal';
     this.library = null;
     this.pending = null;
     this.fwOpen = false;
@@ -131,12 +133,25 @@ Alpine.data('companion', () => ({
     const ok = await this.run(() => tiny.api.call('reset', { port: this.port, baud: BAUD }));
     if (ok) {
       this.toast('Device is resetting');
-      this.fwOpen = false;
-      this.fw = null;
+      this.disconnect(); // device reboots into the new firmware
     }
   },
 
   // --- device library ---------------------------------------------------
+
+  // The custom list command doesn't exist in MCUboot, so a device-side
+  // error or timeout means recovery mode. Port/open errors are rethrown.
+  async detect() {
+    try {
+      await this.fetchLibrary();
+      this.mode = 'normal';
+    } catch (e) {
+      if (!/failed:|Timed out/.test(String(e.message ?? e))) throw e;
+      this.mode = 'bootloader';
+      this.library = null;
+      this.fw = null;
+    }
+  },
 
   async fetchLibrary() {
     const { apps, faces } = await tiny.api.call('listLibrary', { port: this.port, baud: BAUD });
@@ -170,7 +185,7 @@ Alpine.data('companion', () => ({
   },
 
   async loadLibrary() {
-    await this.run(() => this.fetchLibrary());
+    await this.run(() => this.detect());
   },
 
   async remove(item) {
@@ -194,7 +209,7 @@ Alpine.data('companion', () => ({
   },
 
   async stage(paths) {
-    if (!this.connected || this.busy || this.fwOpen) return;
+    if (!this.connected || this.busy || this.mode !== 'normal') return;
     const files = paths.filter((p) => p.toLowerCase().endsWith('.mbin'));
     if (files.length !== paths.length) this.toast('Only .mbin files can be added', true);
     if (!files.length) return;
